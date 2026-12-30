@@ -11,13 +11,20 @@ class NhitsBlock(nn.Module):
         self.horizon_length = horizon_length
         self.params = params
 
+        pooler_name = self.params["pooler_name"]
         hidden_dim = self.params["hidden_dim"]
         downsample_freq = self.params["downsample_freqs"][idx]
         kernel_size = self.params["kernel_sizes"][idx]
         pooler_length = math.ceil(window_length / kernel_size)
         number_knots = max(horizon_length // downsample_freq, 1)
 
-        self.pooler = nn.MaxPool1d(kernel_size=kernel_size, stride=self.params["pooler_strides"][idx], ceil_mode=True)
+        if pooler_name == "max":
+            self.pooler = nn.MaxPool1d(kernel_size=kernel_size, stride=self.params["pooler_strides"][idx], ceil_mode=True)
+        elif pooler_name == "avg":
+            self.pooler = nn.AvgPool1d(kernel_size=kernel_size, stride=self.params["pooler_strides"][idx], ceil_mode=True)
+        else:
+            self.pooler = nn.LPPool1d(kernel_size=kernel_size, stride=self.params["pooler_strides"][idx],
+                                       ceil_mode=True)
         self.core = nn.Sequential(nn.Linear(pooler_length, hidden_dim),
                                   nn.GELU(),
                                   nn.Linear(hidden_dim, 2*hidden_dim),
@@ -102,6 +109,7 @@ if __name__ == "__main__":
                 "hidden_dim": 8,
                 "downsample_freqs": [4, 4, 4],
                 "kernel_sizes": [16, 8, 4],
+                "pooler_name": "max",
                 "pooler_strides": [16, 8, 4],
             }
         }
