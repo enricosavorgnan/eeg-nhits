@@ -19,7 +19,7 @@ class EDFLoader:
     def __init__(self,
                  patient_path: str,
                  patient_id: str,
-                 cluster_gap_seconds: float | int = 18000,
+                 cluster_gap_seconds: float | int = 1800,
                  *args, **kwargs):
         self.path = patient_path
         self.id = patient_id
@@ -177,11 +177,48 @@ class EDFLoader:
 
 class EDFPreprocess:
 
-    def __init__(self, edf_loader: EDFLoader, *args, **kwargs):
-        pass
+    def __init__(self,
+                 edf_loader: EDFLoader,
+                 bandpass_filter_limits: list[float|int] = [0.5, 45],
+                 transient_drop: float|int = 5.0,
+                 downsample_freq: float|int = 128,
+                 clip_max: float|int = 500,
+                 window_lookback: float|int = 256,
+                 window_horizon: float|int = 64,
+                 window_stride: float|int = 128,
+                 pre_ictal_time: float|time = 15.0,
+                 post_ictal_time: float | time = 15.0,
+                 reject_iqr: float = 10.0,
+                 split_ratios: tuple[float] = (0.7, 0.15, 0.15),
+                 *args, **kwargs):
+        self.edf_loader = edf_loader
 
-    def _apply_butterworth(self):
-        pass
+        self.bandpass_filter_limits = bandpass_filter_limits
+        self.transient_drop = transient_drop
+        self.downsample_freq = downsample_freq
+        self.clip_max = clip_max
+        self.window_lookback = window_lookback
+        self.window_horizon = window_horizon
+        self.window_stride = window_stride
+        self.pre_ictal_time = pre_ictal_time
+        self.post_ictal_time = post_ictal_time
+        self.reject_iqr = reject_iqr
+        self.split_ratios = split_ratios
+
+
+    def _apply_butterworth(self, signal, sample_frequency, t_start_global):
+        """Apply IV-th order Butterworth filter & Drop starting transient"""
+        filter = butter(N=4, Wn=self.bandpass_filter_limits, btype="bandpass", fs=sample_frequency, output="sos")
+        signal_filtered = sosfilt(filter, signal, axis=-1)
+
+        drop_samples = int(round(self.transient_drop * sample_frequency))
+        if VERBOSE: print(f"Drop N={drop_samples} samples out of {len(signal_filtered)}")
+        signal_filtered = signal_filtered[:, drop_samples:]
+        t_start_effective = t_start_global + (drop_samples / sample_frequency)
+        return signal_filtered, t_start_effective
+
+
+
 
     def _downsample(self):
         pass
@@ -196,6 +233,9 @@ class EDFPreprocess:
         pass
 
     def _slice_windows(self):
+        pass
+
+    def _compute_freq_metadata(self):
         pass
 
     def _remove_artifact_windows(self):
