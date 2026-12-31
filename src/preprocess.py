@@ -1,0 +1,233 @@
+"""
+Data collection & Preprocessing pipeline
+"""
+import mne as m
+import mne.io
+import numpy as np
+import os
+import re
+from scipy.signal import butter, sosfilt
+import torch
+import yaml
+
+from src import STANDARD_CHANNELS, VERBOSE
+
+
+
+class EDFLoader:
+
+    def __init__(self,
+                 patient_path: str,
+                 patient_id: str,
+                 cluster_gap_seconds: float | int = 18000,
+                 *args, **kwargs):
+        self.path = patient_path
+        self.id = patient_id
+        self.cluster_gap_sec = cluster_gap_seconds
+        self.channels = STANDARD_CHANNELS
+
+        self.files_metadata: list[dict] = []        # Per-EDF metadata
+        self.local_seizures: dict = {}              # File-specific seizures
+        self.global_seizures: list[dict] = []       # All seizures in global clock
+
+
+    def _parse_summary(self) -> dict[str, list[tuple[float|int, float|int]]]:
+        """Parse <patient>-summary.txt and populates self.local_seizures"""
+        summary_path = os.path.join(self.path, f"chb{self.id}-summary.txt")
+        if not os.path.isfile(summary_path):
+            raise FileNotFoundError(f"Summary file not found at: {summary_path}")
+
+        # Define RegEx for extracting EDF Start/End time
+        file_re = re.compile(r"^File Name:\s*(\S+\.edf)", re.IGNORECASE)
+        start_re = re.compile(r"^Seizure(?:\s+\d+)?\s+Start Time:\s*(\d+)\s*seconds?", re.IGNORECASE)
+        end_re = re.compile(r"^Seizure(?:\s+\d+)?\s+End Time:\s*(\d+)\s*seconds?", re.IGNORECASE)
+
+        # Iterate over EDFs
+        current_file = None
+        pending_start = None
+
+        with open(summary_path, "r", encoding="utf-8") as f:
+            for raw_line in f:
+                line = raw_line.strip()
+
+                match_file = file_re.match(line)
+                if match_file:
+                    current_file = match_file.group(1)
+                    self.local_seizures[current_file] = []
+                    pending_start = None
+                    continue
+                if current_file is None:
+                    continue
+
+                match_start = start_re.match(line)
+                if match_start:
+                    pending_start = float(match_start.group(1))
+                    continue
+
+                match_end = end_re.match(line)
+                if match_end and pending_start is not None:
+                    self.local_seizures[current_file].append( (pending_start, float(match_end.group(1))) )
+                    pending_start = None
+        return
+
+
+    def _organize_global_clock(self):
+        """Sorts EDFs using meas_date in EDF header, and create a unique, global patient clock """
+        records = []
+        for name, local_seizure in self.local_seizures.items():
+            path = os.path.join(self.path, name)
+            if not os.path.isfile(path): continue
+
+            # Extract Times and Seizures from EDF header
+            raw_header = mne.io.read_raw_edf(path, preload=False, verbose=False)
+            signal_freq = float(raw_header.info["sfreq"])
+            duration = raw_header.n_times / signal_freq
+            start_dt = raw_header.info["meas_date"]
+
+            records.append({
+                "file_name": name,
+                "file_path": path,
+                "start_dt": start_dt,
+                "signal_freq": signal_freq,
+                "n_times": raw_header.n_times,
+                "duration": duration,
+                "local_seizures": local_seizure
+            })
+            raw_header.close()
+
+        if not records:
+            raise RuntimeError(f"No EDF files found in {self.path}")
+
+        # Sort records chronologically
+        records.sort(key=lambda r: r["start_dt"])
+        t0 = records[0]["start_dt"]
+
+        # Extract global clock
+        for file_id, record in enumerate(records):
+            t_start = (record["start_dt"] - t0).total_seconds()
+            t_end = t_start + record["duration"]
+
+            # Extract local seizures info, wrt global clock
+            file_seizures = []
+            for seizure_start_local, seizure_end_local in record["local_seizures"]:
+                seizure_entry = {
+                    "file_id": file_id,
+                    "file_name": record["file_name"],
+                    "t_on": t_start + seizure_start_local,
+                    "t_off": t_start + seizure_end_local,
+                    "is_clustered": False                       # Update below, globally
+                }
+                self.global_seizures.append(seizure_entry)
+                file_seizures.append(seizure_entry)
+
+            # Improve global seizure info
+            self.files_metadata.append({
+                "file_id": file_id,
+                "file_name": record["file_name"],
+                "file_path": record["file_path"],
+                "signal_freq": record["signal_freq"],
+                "duration": record["duration"],
+                "t_global_start": t_start,
+                "t_global_end": t_end,
+                "has_seizure": len(file_seizures) > 0,
+                "seizures": file_seizures,
+            })
+
+        # Flag clustered seizures
+        self.global_seizures.sort(key=lambda s: s["t_on"])
+        for i in range(1, len(self.global_seizures)):
+            gap = self.global_seizures[i]["t_on"] - self.global_seizures[i - 1]["t_off"]
+            if gap < self.cluster_gap_sec:
+                self.global_seizures[i]["is_clustered"] = True
+
+
+    def load_edf(self, file_id: int) -> tuple[dict, np.ndarray]:
+        """Extract metadata and signals from given file ID"""
+        metadata = self.files_metadata[file_id]
+        raw = mne.io.read_raw_edf(metadata["file_path"], preload=True, verbose=False)
+
+        # Rename changed channels
+        if "T8-P8" not in raw.ch_names and "T8-P8-0" in raw.ch_names:
+            raw.rename_channels({"T8-P8-0": "T8-P8"})
+            if VERBOSE: print(f"Renamed T8-P8-0 channel to T8-P8 for file ID: {file_id} ")
+
+        # Extract standard channels and reorder
+        raw.pick(self.channels)
+        raw.reorder_channels(self.channels)
+        signal = raw.get_data() * 1e6           # MNE use unit V, we use μV
+
+        raw.close()
+        return metadata, signal
+
+
+    def iterate_edf(self, file_ids: list[int]):
+        """Stream the tuple (meta, signal) one EDF file at a time."""
+        for i, file_id in enumerate(file_ids):
+            if VERBOSE: print(f"Yielding ID: {file_id} ({i}/{len(file_ids)})")
+            yield self.load_edf(file_id)
+
+
+    def load(self) -> tuple[list[dict], list[dict]]:
+        """Build and return chronological file metadata and global seizure table"""
+        self._parse_summary()
+        self._organize_global_clock()
+        return self.files_metadata, self.global_seizures
+
+
+
+class EDFPreprocess:
+
+    def __init__(self, edf_loader: EDFLoader, *args, **kwargs):
+        pass
+
+    def _apply_butterworth(self):
+        pass
+
+    def _downsample(self):
+        pass
+
+    def _clip(self):
+        pass
+
+    def _split(self):
+        pass
+
+    def _label_windows(self):
+        pass
+
+    def _slice_windows(self):
+        pass
+
+    def _remove_artifact_windows(self):
+        pass
+
+    def _create_info_recap(self):
+        pass
+
+    def _stack_edfs(self):
+        pass
+
+    def save(self, path):
+        pass
+
+    def preprocess(self):
+        pass
+
+
+if __name__ == "__main__":
+    for pid, id in zip(["chb01", "chb03", "chb10"], ["01", "03", "10"]):
+
+        loader = EDFLoader(patient_path=f"data/chbmit/{pid}", patient_id=id)
+        files_metadata, seizures = loader.load()
+
+        total_h = sum(f["duration"] for f in files_metadata) / 3600.0
+        print(files_metadata[0]["file_path"])
+        meta, signal = loader.load_edf(0)
+        signal_freq = meta["signal_freq"]
+        print(
+            f"\n\n ========== \n\n{pid}:\n{len(files_metadata)} files ({total_h:.1f} h), \n"
+            f"{len(seizures)} seizures \n"
+            f"\t (of which clustered={sum(s['is_clustered'] for s in seizures)}), \n"
+            f"Sample shape={signal.shape}, sfreq={signal_freq}, \n"
+            f"Signal range: [{signal.min():.1f}, {signal.max():.1f}] μV"
+        )
