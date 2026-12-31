@@ -101,7 +101,7 @@ Finally, following [^14], I set as lookback period $L=256$ steps (2.0 s), foreca
 ## 4. Model
 ### 4.1 Implementation
 ### 4.2 Code Reproducibility
-All the code is available at this [GitHub repository](https://github.com/enricosavorgnan/eeg-nhits)
+All the code is publicly available at this GitHub [repository link](https://github.com/enricosavorgnan/epileptic-seizure-detector) under a 
 
 ## 5. Results
 ### 5.1 Results
