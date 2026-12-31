@@ -58,14 +58,36 @@ Moreover, the VAE can be used as a recurrent unit and included into a RNN, a LST
 Both [^7] and [^8] use behind-the-ear EEG signal dataset, and reach AUROC of around 0.8 in their private dataset.
 
 Seizure prediction is mostly performed via CNN, that can take advantage of their flexibility and can extract different information at each convolutional layer.
-In the context of prediction a set of criteria, known as the Epilepsy Prediction Evaluation Criteria [^9], has been introduced. It consists of a set of metrics to measure the performance of the models beyond simple AUROC and MSE. Among the metrics, we highlight: the **Maximum False Positive Rate** (FPR), computed as the highest allowable prediction error rate within a given time interval; the **Seizure Onset Period** (SOP), i.e., the timeframe during which a seizure is expected to occur following a prediction; and the **Seizure Prediction Horizon** (SPH), computed as the distance in time between the prediction and the SOP.   
+In the context of prediction a set of criteria, known as the Epilepsy Prediction Evaluation Criteria [^9], has been introduced. It consists of a set of metrics to measure the performance of the models beyond simple AUROC and MSE. Among the metrics, I highlight: the **Maximum False Positive Rate** (FPR), computed as the highest allowable prediction error rate within a given time interval; the **Seizure Onset Period** (SOP), i.e., the timeframe during which a seizure is expected to occur following a prediction; and the **Seizure Prediction Horizon** (SPH), computed as the distance in time between the prediction and the SOP.   
 The model's parameters should be tuned to ensure that the false prediction rate for each patient remains within the FPR.  
 Among the most relevant results, [^10] stands out for its impressive performances on due of the most common public datasets, namely CHB-MIT and the Bonn dataset (more details in the next section).  
 Their pipeline adopts a particular type of transform, called *synchro-extracting transform*, that paired with Single-Value Decomposition and STFT allows for a cleaner and more sensible learning.
 
 ## 3. Data
+This section discusses the dataset chosen for this project, as well as the preprocessing pipeline operated on data.  
+The information on datasets and common pipelines for seizure analysis is taken from [^5] and [^6].
+
 ### 3.1 Dataset
+There exists a variety of public EEG datasets employed for seizure recognition.  
+Among them, I highlight: the **CHB-MIT Scalp EEG** database [^11], including 23 pediatric subjects with a total amount of 844 hours of scalp EEG recordings; the **University of Bonn** database [^12], consisting of 500 single-channel EEG sequences with removed artifacts; the **Bern-Barcelona** dataset [^13], including both focal and non-focal EEG recordings for a total amount of 40 hours.
+
+Because of the large amount of data contained, as well as because of the large number of seizure events included in the recordings (182 overall), the CHB-MIT dataset is utilized here.    
+The recordings included are sampled at 256 Hz with 16-bit resolution, with electrodes placed according to the International 10-20 system, with 23-channel montages.  
+The subjects, 22 in total, are aged between 1 and 22 years; 5 of them are male (3-22 y/o) and 17 are female (1-19 y/o).
+All the data has been collected at the Children's Hospital of Boston.
+
 ### 3.2 Preprocessing Pipeline
+Following some best-practices, I trained several NHITS model instances, each on signals coming from a single patient, different among the instances. 
+This choice has been applied because of the intrinsic variability in the patients' recordings, also considering their young age.  
+Not only, seizures tend to appear in different way among patients, as noticed in [^6]; thus working with all the patients together would lead the model to learn just some *mean* behavior, useless in this case since seizures warning signs lie in details.
+I considered  a small cohort of 5 patients having each a more than 5 seizures, indexed as `chb01`, `chb03`, `chb05`, `chb07`, `chb08`.
+
+Thermal, power-line noise and the interference with ECG and EMG signal are well-known problems in EEG signal recordings. In the case of CHB-MIT, the main noise is the power-line noise at 60Hz (and its 120Hz and 180Hz harmonics).
+In order to remove this noise, I have applied a band-pass 0.5-45 Hz, called 4-th order Butterworth, common choice in literature, which removes low-frequency sweat drift and most of the high-frequency EMG muscle  and power-line noises. Since we do not want to leak future information, we use causal filtering through `scipy.signal.sosfilt` package.  
+Because of computational resources constraints, I have  downsampled the EEG signal from 256 to 128 Hz, without losses in the common $\delta, \theta, \alpha$, and $\beta$ seizure bands.
+I have also clipped signal at very extreme saturation $\pm 500 \mu\text{V}$, and during the inter-ictal training I reject windows having peaks amplitude exceeding $10\times$ the patient's mean IQR, so to avoid NHITS learning movements artifacts as "normal".
+
+Finally, following [^12], I set as lookback period $L=256$ steps (2.0 s), forecast horizon $H=64$ (0.5 s), and stride between windows $S = 128$ (1.0 s).
 
 ## 4. Model
 ### 4.1 Implementation
@@ -98,3 +120,7 @@ Their pipeline adopts a particular type of transform, called *synchro-extracting
 [^9]: zhang 24, maiwald et al 2004
 
 [^10]: Zhang 24, Ra and Li 2023
+
+[^11]: Tadesse 26, 15 CHB-MIT, you can cite also at [this link](https://physionet.org/content/chbmit/1.0.0/)
+
+[^12]: Khan 23 
