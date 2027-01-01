@@ -179,22 +179,27 @@ class EDFPreprocess:
 
     def __init__(self,
                  edf_loader: EDFLoader,
+                 t_start_global: float|int = 0.0,
                  bandpass_filter_limits: list[float|int] = [0.5, 45],
                  transient_drop: float|int = 5.0,
+                 signal_freq: float|int = 256,
                  downsample_freq: float|int = 128,
                  clip_max: float|int = 500,
                  window_lookback: float|int = 256,
                  window_horizon: float|int = 64,
                  window_stride: float|int = 128,
-                 pre_ictal_time: float|time = 15.0,
-                 post_ictal_time: float | time = 15.0,
+                 pre_ictal_time: float|int = 15.0,
+                 post_ictal_time: float|int = 15.0,
+                 inter_ictal_time: float|int = 60.0,
                  reject_iqr: float = 10.0,
                  split_ratios: tuple[float] = (0.7, 0.15, 0.15),
                  *args, **kwargs):
         self.edf_loader = edf_loader
 
+        self.t_start_global = t_start_global
         self.bandpass_filter_limits = bandpass_filter_limits
         self.transient_drop = transient_drop
+        self.signal_freq = signal_freq
         self.downsample_freq = downsample_freq
         self.clip_max = clip_max
         self.window_lookback = window_lookback
@@ -202,32 +207,67 @@ class EDFPreprocess:
         self.window_stride = window_stride
         self.pre_ictal_time = pre_ictal_time
         self.post_ictal_time = post_ictal_time
+        self.inter_ictal_time = inter_ictal_time
         self.reject_iqr = reject_iqr
         self.split_ratios = split_ratios
 
 
-    def _apply_butterworth(self, signal, sample_frequency, t_start_global):
+    def _apply_butterworth(self, signal):
         """Apply IV-th order Butterworth filter & Drop starting transient"""
-        filter = butter(N=4, Wn=self.bandpass_filter_limits, btype="bandpass", fs=sample_frequency, output="sos")
+        filter = butter(N=4, Wn=self.bandpass_filter_limits, btype="bandpass", fs=self.signal_freq, output="sos")
         signal_filtered = sosfilt(filter, signal, axis=-1)
 
-        drop_samples = int(round(self.transient_drop * sample_frequency))
+        drop_samples = int(round(self.transient_drop * self.signal_freq))
         if VERBOSE: print(f"Drop N={drop_samples} samples out of {len(signal_filtered)}")
         signal_filtered = signal_filtered[:, drop_samples:]
-        t_start_effective = t_start_global + (drop_samples / sample_frequency)
+        t_start_effective = self.t_start_global + (drop_samples / self.signal_freq)
         return signal_filtered, t_start_effective
 
 
+    def _downsample(self, signal):
+        """Apply a frequency downsampling"""
+        factor = int(round(self.signal_freq / self.downsample_freq))
+        return signal[:, ::factor]
 
-
-    def _downsample(self):
-        pass
 
     def _clip(self):
-        pass
+        """Clip extreme peaks to [- clip_max, + clip_max] μV + Cast to float32"""
+        return np.clip(signal, min=-self.clip_max, max=self.clip_max).astype(np.float32)
+
 
     def _split(self):
-        pass
+        """Split EDF signal into windows"""
+        seizures = self.edf_loader.global_seizures
+        test_seizure_ids = []
+        inter_candidate_ids = []
+
+        for metadata in self.edf_loader.files_metadata:
+            id = metadata["file_id"]
+            t_start = metadata["t_global_start"]
+            t_end = metadata["t_global_end"]
+
+            # If ictal or pre-ictal go to test
+            touches_seizure = any( (t_start < seizure["t_off"]) and (t_end > seizure["t_on"] - self.pre_ictal_time) for seizure in seizures )
+            if touches_seizure:
+                test_seizure_ids.append(id)
+                continue
+
+            # If inter-ictal outside the safety range ±60min
+            unsafe_seizure = any( (t_start >= seizure["t_on"] - self.inter_ictal_time) or (t_end <= seizure["t_off"] + self.inter_ictal_time) for seizure in seizures )
+            if not unsafe_seizure:
+                inter_candidate_ids.append(id)
+
+        n_inter = len(inter_candidate_ids)
+        n_train = int(round(n_inter * self.split_ratios[0]))
+        n_cal = int(round(n_inter * self.split_ratios[1]))
+
+        train_ids = inter_candidate_ids[:n_train]
+        cal_ids = inter_candidate_ids[n_train : n_train + n_cal]
+        test_inter_ids = inter_candidate_ids[n_train + n_cal :]
+        test_ids = sorted(set(test_inter_ids + test_seizure_ids))
+
+        return {"train": train_ids, "calibration": cal_ids, "test": test_ids}
+
 
     def _label_windows(self):
         pass
@@ -250,7 +290,7 @@ class EDFPreprocess:
     def save(self, path):
         pass
 
-    def preprocess(self):
+    def preprocess(self, outputh: str = "data/processed"):
         pass
 
 
