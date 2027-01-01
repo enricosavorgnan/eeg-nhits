@@ -1,8 +1,7 @@
 """
 Data collection & Preprocessing pipeline
 """
-import mne as m
-import mne.io
+import mne
 import numpy as np
 import os
 import re
@@ -179,7 +178,6 @@ class EDFPreprocess:
 
     def __init__(self,
                  edf_loader: EDFLoader,
-                 t_start_global: float|int = 0.0,
                  bandpass_filter_limits: list[float|int] = [0.5, 45],
                  transient_drop: float|int = 5.0,
                  signal_freq: float|int = 256,
@@ -188,15 +186,14 @@ class EDFPreprocess:
                  window_lookback: float|int = 256,
                  window_horizon: float|int = 64,
                  window_stride: float|int = 128,
-                 pre_ictal_time: float|int = 15.0,
-                 post_ictal_time: float|int = 15.0,
-                 inter_ictal_time: float|int = 60.0,
+                 pre_ictal_time: float|int = 900.0,
+                 post_ictal_time: float|int = 900.0,
+                 inter_ictal_time: float|int = 3600.0,
                  reject_iqr: float = 10.0,
                  split_ratios: tuple[float] = (0.7, 0.15, 0.15),
                  *args, **kwargs):
         self.edf_loader = edf_loader
 
-        self.t_start_global = t_start_global
         self.bandpass_filter_limits = bandpass_filter_limits
         self.transient_drop = transient_drop
         self.signal_freq = signal_freq
@@ -212,15 +209,15 @@ class EDFPreprocess:
         self.split_ratios = split_ratios
 
 
-    def _apply_butterworth(self, signal: np.ndarray):
+    def _apply_butterworth(self, signal: np.ndarray, t_global_start: float|int):
         """Apply IV-th order Butterworth filter & Drop starting transient"""
         filter = butter(N=4, Wn=self.bandpass_filter_limits, btype="bandpass", fs=self.signal_freq, output="sos")
         signal_filtered = sosfilt(filter, signal, axis=-1)
 
         drop_samples = int(round(self.transient_drop * self.signal_freq))
-        if VERBOSE: print(f"Drop N={drop_samples} samples out of {len(signal_filtered)}")
+        if VERBOSE: print(f"Drop N={drop_samples} samples out of {signal_filtered.shape[-1]}")
         signal_filtered = signal_filtered[:, drop_samples:]
-        t_start_effective = self.t_start_global + (drop_samples / self.signal_freq)
+        t_start_effective = t_global_start + (drop_samples / self.signal_freq)
         return signal_filtered, t_start_effective
 
 
@@ -253,7 +250,7 @@ class EDFPreprocess:
                 continue
 
             # If inter-ictal outside the safety range ±60min
-            unsafe_seizure = any( (t_start >= seizure["t_on"] - self.inter_ictal_time) or (t_end <= seizure["t_off"] + self.inter_ictal_time) for seizure in seizures )
+            unsafe_seizure = any( (t_start >= seizure["t_on"] - self.inter_ictal_time) and (t_end <= seizure["t_off"] + self.inter_ictal_time) for seizure in seizures )
             if not unsafe_seizure:
                 inter_candidate_ids.append(id)
 
@@ -288,13 +285,13 @@ class EDFPreprocess:
             }
 
         # Create sliding windows
-        views = np.lib.stride_tricks.sliding_window_view(signal, window_tot, axis=-1)
+        views = np.lib.stride_tricks.sliding_window_view(signal, window_tot, axis=-1)[:, ::self.window_stride, :]
         views = np.transpose(views, (1,0,2))
         number_windows = views.shape[0]
 
         # Create the set of look-backs and of horizons
-        x = np.ascontiguousarray(views[:,:, :self.window_lookback], type=np.float32)
-        y = np.ascontiguousarray(views[:,:, self.window_lookback:], type=np.float32)
+        x = np.ascontiguousarray(views[:,:, :self.window_lookback], dtype=np.float32)
+        y = np.ascontiguousarray(views[:,:, self.window_lookback:], dtype=np.float32)
 
         # Adjust times to match windows
         starts = np.arange(number_windows, dtype=np.float64) * self.window_stride
@@ -310,8 +307,10 @@ class EDFPreprocess:
 
     def _label_windows(self, t: np.ndarray):
         """Assign each window a state label using global information"""
+        seizures = self.edf_loader.global_seizures
+
         number_window = t.shape[0]
-        labels = np.fill(number_window, LABELS["inter_ictal"], dtype=np.int8)
+        labels = np.full(number_window, LABELS["inter_ictal"], dtype=np.int8)
         if number_window == 0: return labels
 
         window_start = t[:, 0]
@@ -319,7 +318,7 @@ class EDFPreprocess:
 
         # If inside the "limbo" period, set label as "buffer"
         for seizure in seizures:
-            mask = (window_start < seizure["t_off"] + self.inter_ictal_time) & (window_end > seizure["t_on" - self.inter_ictal_time])
+            mask = (window_start < seizure["t_off"] + self.inter_ictal_time) & (window_end > seizure["t_on"] - self.inter_ictal_time)
             labels[mask] = LABELS["buffer"]
 
         # Post-ictal label
@@ -346,7 +345,7 @@ class EDFPreprocess:
         x, y = split_data["x"], split_data["y"]
         number_windows = x.shape[0]
         if number_windows == 0:
-            return split_data, {"patient_mean_iqr": 0.0, "threshold": 0.0, "rejected": 0}
+            return split_data, {"patient_mean_iqr": 0.0, "threshold": 0.0, "n_before": 0, "n_after": 0, "rejected": 0}
 
         # Per-channel IQR
         channel_iqrs = []
@@ -358,8 +357,8 @@ class EDFPreprocess:
         threshold = self.reject_iqr * mean_iqr
 
         # Keep window if its peak is below threshold
-        peak_x = np.max(np.abs(x), axis=(1,2))
-        peak_y = np.max(np.abs(y), axis=(1,2))
+        peak_x = np.maximum(x.max(axis=(1, 2)), -x.min(axis=(1, 2)))
+        peak_y = np.maximum(y.max(axis=(1, 2)), -y.min(axis=(1, 2)))
         keep = np.maximum(peak_x, peak_y) <= threshold
 
         filtered_data = {k: v[keep] for k,v in split_data.items()}
@@ -387,8 +386,7 @@ class EDFPreprocess:
             "target_sfreq_hz": self.downsample_freq,
             "nyquist_hz": self.downsample_freq / 2.0,
             "bandpass_hz": list(self.bandpass_filter_limits),
-            "filter_order": self.filter_order,
-            "transient_drop_sec": self.transient_drop_sec,
+            "transient_drop": self.transient_drop,
             "window_lookback_samples": self.window_lookback,
             "window_lookback_sec": self.window_lookback / self.downsample_freq,
             "window_horizon_samples": self.window_horizon,
@@ -442,9 +440,9 @@ class EDFPreprocess:
 
             for meta, signal in self.edf_loader.iterate_edf(ids):
                 # Filter
-                signal, t_effective_start = self._apply_butterworth(signal, meta["signal_freq"], meta["t_global_start"] )
+                signal, t_effective_start = self._apply_butterworth(signal, meta["t_global_start"] )
                 # Downsample
-                signal = self._downsample(signal, meta["signal_freq"])
+                signal = self._downsample(signal)
                 # Clip
                 signal = self._clip(signal)
 
@@ -454,7 +452,7 @@ class EDFPreprocess:
                 windows["label"] = self._label_windows(windows["t"])
                 # Train and calibration are only inter-ictal
                 if split_name in ("train", "calibration"):
-                    inter_mask = windows["label"] == LABEL_MAP["inter_ictal"]
+                    inter_mask = windows["label"] == LABELS["inter_ictal"]
                     windows = {k: v[inter_mask] for k, v in windows.items()}
                 if windows["x"].shape[0] > 0:
                     chunks.append(windows)
