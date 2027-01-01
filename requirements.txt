@@ -1,5 +1,7 @@
 matplotlib
+mne
 numpy
+physionet
 pyyaml
 scipy
 scikit-learn
