@@ -490,6 +490,23 @@ class EDFPreprocess:
 
 
 if __name__ == "__main__":
+    config = {
+        "bandpass_filter_limits": [0.5, 45],
+        "transient_drop": 5.0,
+        "signal_freq": 256,
+        "downsample_freq": 128,
+        "clip_max": 500,
+        "window_lookback": 256,
+        "window_horizon": 64,
+        "window_stride": 128,
+        "pre_ictal_time": 900.0,
+        "post_ictal_time": 900.0,
+        "inter_ictal_time": 3600.0,
+        "reject_iqr": 10.0,
+        "split_ratios": (0.7, 0.15, 0.15)
+    }
+
+
     for pid, id in zip(["chb01", "chb03", "chb10"], ["01", "03", "10"]):
 
         loader = EDFLoader(patient_path=f"data/chbmit/{pid}", patient_id=id)
@@ -506,3 +523,9 @@ if __name__ == "__main__":
             f"Sample shape={signal.shape}, sfreq={signal_freq}, \n"
             f"Signal range: [{signal.min():.1f}, {signal.max():.1f}] μV"
         )
+        del signal
+
+        preprocessor = EDFPreprocess(edf_loader=loader, **config)
+        config_path = preprocessor.preprocess(output="data/processed")
+        print(f"[{pid}] Preprocessing complete. Config saved to: {config_path}")
+        del preprocessor, loader
