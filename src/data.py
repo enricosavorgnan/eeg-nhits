@@ -68,8 +68,8 @@ class EDFDataset(Dataset):
 
 
 if __name__ == "__main__":
-    train_ds = EDFDataset("data/processed/chb03/train.pt", seed=42, shuffle_train=True, batch_size=64)
-    train_loader = train_ds.create()
+    train_data = EDFDataset("data/processed/chb03/train.pt", seed=42, shuffle_train=True, batch_size=64)
+    train_loader = train_data.create()
 
     batch = next(iter(train_loader))
     for k, v in batch.items():
