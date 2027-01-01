@@ -10,7 +10,7 @@ from scipy.signal import butter, sosfilt
 import torch
 import yaml
 
-from src import STANDARD_CHANNELS, VERBOSE
+from src import STANDARD_CHANNELS, LABELS, VERBOSE
 
 
 
@@ -212,7 +212,7 @@ class EDFPreprocess:
         self.split_ratios = split_ratios
 
 
-    def _apply_butterworth(self, signal):
+    def _apply_butterworth(self, signal: np.ndarray):
         """Apply IV-th order Butterworth filter & Drop starting transient"""
         filter = butter(N=4, Wn=self.bandpass_filter_limits, btype="bandpass", fs=self.signal_freq, output="sos")
         signal_filtered = sosfilt(filter, signal, axis=-1)
@@ -224,19 +224,19 @@ class EDFPreprocess:
         return signal_filtered, t_start_effective
 
 
-    def _downsample(self, signal):
+    def _downsample(self, signal: np.ndarray):
         """Apply a frequency downsampling"""
         factor = int(round(self.signal_freq / self.downsample_freq))
         return signal[:, ::factor]
 
 
-    def _clip(self):
+    def _clip(self, signal: np.ndarray):
         """Clip extreme peaks to [- clip_max, + clip_max] μV + Cast to float32"""
         return np.clip(signal, min=-self.clip_max, max=self.clip_max).astype(np.float32)
 
 
     def _split(self):
-        """Split EDF signal into windows"""
+        """Identify train, calibration and test EDF chunks"""
         seizures = self.edf_loader.global_seizures
         test_seizure_ids = []
         inter_candidate_ids = []
@@ -269,29 +269,226 @@ class EDFPreprocess:
         return {"train": train_ids, "calibration": cal_ids, "test": test_ids}
 
 
-    def _label_windows(self):
-        pass
+    def _slice_windows(self,
+                       signal: np.ndarray,
+                       t_effective_start: float|int,
+                       file_id: int
+                       ) -> dict[str, np.ndarray]:
+        """Create EDF windows"""
+        window_tot = self.window_lookback + self.window_horizon
+        n_samples = signal.shape[-1]
 
-    def _slice_windows(self):
-        pass
+        # If window is too short
+        if n_samples < window_tot:
+            return {
+                "x": np.empty((0, signal.shape[0], self.window_lookback), dtype=np.float32),
+                "y": np.empty((0, signal.shape[0], self.window_horizon), dtype=np.float32),
+                "t": np.empty((0, 2), dtype=np.float64),
+                "file_id": np.empty((0,), dtype=np.int16)
+            }
 
-    def _compute_freq_metadata(self):
-        pass
+        # Create sliding windows
+        views = np.lib.stride_tricks.sliding_window_view(signal, window_tot, axis=-1)
+        views = np.transpose(views, (1,0,2))
+        number_windows = views.shape[0]
 
-    def _remove_artifact_windows(self):
-        pass
+        # Create the set of look-backs and of horizons
+        x = np.ascontiguousarray(views[:,:, :self.window_lookback], type=np.float32)
+        y = np.ascontiguousarray(views[:,:, self.window_lookback:], type=np.float32)
 
-    def _create_info_recap(self):
-        pass
+        # Adjust times to match windows
+        starts = np.arange(number_windows, dtype=np.float64) * self.window_stride
+        t_start = t_effective_start + starts / self.downsample_freq
+        t_end = t_start + window_tot / self.downsample_freq
+        t = np.stack([t_start, t_end], axis=1)
 
-    def _stack_edfs(self):
-        pass
+        # Expand ID to all windows
+        ids = np.full(number_windows, file_id, dtype=np.int16)
 
-    def save(self, path):
-        pass
+        return {"x": x, "y": y, "t": t, "file_id": ids}
 
-    def preprocess(self, outputh: str = "data/processed"):
-        pass
+
+    def _label_windows(self, t: np.ndarray):
+        """Assign each window a state label using global information"""
+        number_window = t.shape[0]
+        labels = np.fill(number_window, LABELS["inter_ictal"], dtype=np.int8)
+        if number_window == 0: return labels
+
+        window_start = t[:, 0]
+        window_end = t[:, 1]
+
+        # If inside the "limbo" period, set label as "buffer"
+        for seizure in seizures:
+            mask = (window_start < seizure["t_off"] + self.inter_ictal_time) & (window_end > seizure["t_on" - self.inter_ictal_time])
+            labels[mask] = LABELS["buffer"]
+
+        # Post-ictal label
+        for seizure in seizures:
+            mask = (window_start < seizure["t_off"] + self.post_ictal_time) & (window_end > seizure["t_off"])
+            labels[mask] = LABELS["post_ictal"]
+
+        # Pre-ictal label
+        for seizure in seizures:
+            if seizure["is_clustered"] is True: continue
+            mask = (window_start < seizure["t_on"]) & (window_end > seizure["t_on"] - self.pre_ictal_time)
+            labels[mask] = LABELS["pre_ictal"]
+
+        # Ictal label
+        for seizure in seizures:
+            mask = (window_start < seizure["t_off"]) & (window_end > seizure["t_on"])
+            labels[mask] = LABELS["ictal"]
+
+        return labels
+
+
+    def _remove_artifact_windows(self, split_data: dict[str, np.ndarray]):
+        """Train-only artifact rejection"""
+        x, y = split_data["x"], split_data["y"]
+        number_windows = x.shape[0]
+        if number_windows == 0:
+            return split_data, {"patient_mean_iqr": 0.0, "threshold": 0.0, "rejected": 0}
+
+        # Per-channel IQR
+        channel_iqrs = []
+        for channel in range(x.shape[1]):
+            q25, q75 = np.percentile(x[:, channel, :], [25, 75])
+            channel_iqrs.append(float(q75-q25))
+        # Mean IQR and threshold
+        mean_iqr = float(np.mean(channel_iqrs))
+        threshold = self.reject_iqr * mean_iqr
+
+        # Keep window if its peak is below threshold
+        peak_x = np.max(np.abs(x), axis=(1,2))
+        peak_y = np.max(np.abs(y), axis=(1,2))
+        keep = np.maximum(peak_x, peak_y) <= threshold
+
+        filtered_data = {k: v[keep] for k,v in split_data.items()}
+        stats = {
+            "patient_mean_iqr": round(mean_iqr, 4),
+            "threshold": round(threshold, 4),
+            "n_before": int(number_windows),
+            "n_after": int(filtered_data["x"].shape[0]),
+            "rejected": int(number_windows - filtered_data["x"].shape[0])
+        }
+        return filtered_data, stats
+
+
+    def _stack_edfs(self,
+                    chunks: list[dict[str, np.ndarray]]
+                    ) -> dict[str, np.ndarray]:
+        """Concatenate windows."""
+        return {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
+
+
+    def _create_info_recap(self, path, recap):
+        """Write preprocessing hyperparameters and label counts to YAML"""
+        hyperparams = {
+            "orig_sfreq_hz": self.signal_freq,
+            "target_sfreq_hz": self.downsample_freq,
+            "nyquist_hz": self.downsample_freq / 2.0,
+            "bandpass_hz": list(self.bandpass_filter_limits),
+            "filter_order": self.filter_order,
+            "transient_drop_sec": self.transient_drop_sec,
+            "window_lookback_samples": self.window_lookback,
+            "window_lookback_sec": self.window_lookback / self.downsample_freq,
+            "window_horizon_samples": self.window_horizon,
+            "window_horizon_sec": self.window_horizon / self.downsample_freq,
+            "window_stride_samples": self.window_stride,
+            "window_stride_sec": self.window_stride / self.downsample_freq,
+        }
+        recap = recap | hyperparams
+
+        os.makedirs(path, exist_ok=True)
+        yaml_path = os.path.join(path, "preprocessing_config.yaml")
+        with open(yaml_path, "w", encoding="utf-8") as f:
+            yaml.safe_dump(recap, f, sort_keys=False)
+        return yaml_path
+
+
+    def save(self, path: str, name: str, data: dict[str, np.ndarray]):
+        os.makedirs(path, exist_ok=True)
+        out_path = os.path.join(path, f"{name}.pt")
+        payload = {k: torch.from_numpy(v) for k, v in data.items()}
+        torch.save(payload, out_path)
+        return out_path
+
+
+    def preprocess(self, output: str = "data/processed"):
+        """Do whole preprocessing pipeline"""
+        if not self.edf_loader.files_metadata:
+            self.edf_loader.load()
+
+        out_dir = os.path.join(output, f"chb{self.edf_loader.id}")
+        split_ids = self._split()
+
+        # Hyperparameters recap
+        recap = {
+            "patient_id": f"chb{self.edf_loader.id}",
+            "channels": list(self.edf_loader.channels),
+            "label_map": LABELS,
+            "clip_max_uv": self.clip_max,
+            "iqr_reject_mult": self.reject_iqr,
+            "pre_ictal_min": self.pre_ictal_time / 60.0,
+            "post_ictal_min": self.post_ictal_time / 60.0,
+            "inter_ictal_margin_min": self.inter_ictal_time / 60.0,
+            "cluster_gap_sec": self.edf_loader.cluster_gap_sec,
+            "global_seizures": self.edf_loader.global_seizures,
+            "splits": {},
+        }
+
+        for split_name in ("train", "calibration", "test"):
+            ids = split_ids[split_name]
+            chunks = []
+
+            for meta, signal in self.edf_loader.iterate_edf(ids):
+                # Filter
+                signal, t_effective_start = self._apply_butterworth(signal, meta["signal_freq"], meta["t_global_start"] )
+                # Downsample
+                signal = self._downsample(signal, meta["signal_freq"])
+                # Clip
+                signal = self._clip(signal)
+
+                # Slice
+                windows = self._slice_windows(signal, t_effective_start, meta["file_id"])
+                # Label
+                windows["label"] = self._label_windows(windows["t"])
+                # Train and calibration are only inter-ictal
+                if split_name in ("train", "calibration"):
+                    inter_mask = windows["label"] == LABEL_MAP["inter_ictal"]
+                    windows = {k: v[inter_mask] for k, v in windows.items()}
+                if windows["x"].shape[0] > 0:
+                    chunks.append(windows)
+
+            # Stack chunks
+            split_data = self._stack_edfs(chunks)
+            # Free chunk to save memory
+            del chunks
+
+            split_info = {
+                "file_ids": ids,
+                "file_names": [self.edf_loader.files_metadata[i]["file_name"] for i in ids],
+            }
+
+            if split_name == "train":
+                split_data, stats = self._remove_artifact_windows(split_data)
+                split_info["artifact_rejection"] = stats
+
+            # Count windows per label
+            values, counts = np.unique(split_data["label"], return_counts=True)
+            inv_map = {v: k for k, v in LABELS.items()}
+            split_info["n_windows"] = int(split_data["x"].shape[0])
+            split_info["label_counts"] = {inv_map[int(v)]: int(c) for v, c in zip(values, counts)}
+            recap["splits"][split_name] = split_info
+
+            # Save data
+            self.save(out_dir, split_name, split_data)
+            if VERBOSE:
+                print(f"[chb{self.edf_loader.id}] Saved {split_name}: {split_info['label_counts']}")
+            del split_data
+
+        self.recap = recap
+        return self._create_info_recap(out_dir, recap)
+
 
 
 if __name__ == "__main__":
