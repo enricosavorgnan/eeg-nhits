@@ -37,7 +37,6 @@ class RevIN(nn.Module):
 
 
 
-
 class NhitsBlock(nn.Module):
 
     def __init__(self, idx, window_length, horizon_length, params, *args, **kwargs):
@@ -52,10 +51,6 @@ class NhitsBlock(nn.Module):
         downsample_freq = self.params["downsample_freqs"][idx]
         kernel_size = self.params["kernel_sizes"][idx]
         pooler_stride = self.params["pooler_strides"][idx]
-        # Define the length of the pooler and the overall number of knots
-        # Both depend on the frequency of the stack
-        pooler_length = (window_length - kernel_size) // pooler_stride + 1
-        number_knots = max(horizon_length // downsample_freq, 1)
 
         # Pooler
         if pooler_name == "max":
@@ -64,6 +59,10 @@ class NhitsBlock(nn.Module):
             self.pooler = nn.AvgPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True)
         else:
             self.pooler = nn.LPPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True, norm_type=2)
+        # Define the length of the pooler and the overall number of knots
+        with torch.no_grad():
+            pooler_length = self.pooler(torch.empty(1, 1, window_length)).shape[-1]
+        number_knots = max(horizon_length // downsample_freq, 1)
 
         # Core and Heads
         self.core = nn.Sequential(nn.Linear(pooler_length, hidden_dim),
@@ -105,8 +104,8 @@ class NhitsStack(nn.Module):
         self.horizon_length = horizon_length
 
         self.blocks = nn.ModuleList([
-            NhitsBlock(idx=i, window_length=window_length, horizon_length=self.horizon_length, params=params["block"])
-            for i in range(params["number_blocks"])
+            NhitsBlock(idx=idx, window_length=window_length, horizon_length=self.horizon_length, params=params)
+            for _ in range(params["number_blocks"])
         ])
 
 
@@ -132,7 +131,7 @@ class NHITS(nn.Module):
         self.use_revin = params["revin_use"]
 
         if self.use_revin:
-            self.revin = RevIN(num_channels=self.params["revin_n_channels"], eps=params["revin_eps"], affine=params["revin_affine"])
+            self.revin = RevIN(num_channels=params["revin_n_channels"], eps=params["revin_eps"], affine=params["revin_affine"])
         else:
             self.revin = None
 
@@ -141,7 +140,8 @@ class NHITS(nn.Module):
         ])
 
 
-    def forward(self, window: torch.Tensor):
+    def forward(self, window: torch.Tensor, denormalize: bool = True):
+        """Set `denormalize=True` during inference, otherwise gradients are  """
         # Normalize
         if self.revin is not None:
             residual, mu, sigma = self.revin.normalize(window)
@@ -159,7 +159,7 @@ class NHITS(nn.Module):
             forecasts.append(forecast)
 
         # Denormalize
-        if self.revin is not None:
+        if self.revin is not None and denormalize is True:
             horizon = self.revin.denormalize(window=horizon, mu=mu, sigma=sigma, add_mean=True)
             residual = self.revin.denormalize(window=residual, mu=mu, sigma=sigma, add_mean=False)
             forecasts = [self.revin.denormalize(window=forecast, mu=mu, sigma=sigma, add_mean=(i==0) )
@@ -172,19 +172,19 @@ class NHITS(nn.Module):
 
 if __name__ == "__main__":
     config = {
-        "num_channels": 18,
         "window_length": 256,   # 2.0 s @ 128 Hz
         "horizon_length": 64,   # 0.5 s @ 128 Hz
-        "revin_use": True,      #
-        "revine_eps": 1e-5,
+        "revin_use": True,
+        "revin_n_channels": 18,
+        "revin_eps": 1e-5,
         "revin_affine": False,
         "number_stacks": 3,
         "stack": {
             "number_blocks": 2,
-            "hidden_dim": 64,
+            "hidden_dim": 32,
             "pooler_name": "avg",
-            "kernel_sizes": [32, 16, 8, 4],         # 4, 8, 16 32 Hz
-            "pooler_strides": [32, 16, 8, 4],
+            "kernel_sizes": [32, 8, 2],         # 2, 8, 32 Hz
+            "pooler_strides": [16, 4, 2],
             "downsample_freqs": [8, 2, 1],
             "dropout": 0.1,
         }
@@ -193,4 +193,5 @@ if __name__ == "__main__":
     nhits = NHITS(config)
     print(nhits)
 
-    print (sum(p.numel() for p in nhits.parameters()))
+    print(f"Total params: {sum(p.numel() for p in nhits.parameters())}")
+    print(f"Trainable params: {sum(p.numel() for p in nhits.parameters() if p.requires_grad):,}")
