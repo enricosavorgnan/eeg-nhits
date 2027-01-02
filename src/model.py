@@ -17,10 +17,11 @@ class NhitsBlock(nn.Module):
 
         pooler_name = self.params["pooler_name"]
         hidden_dim = self.params["hidden_dim"]
+        dropout = self.params["dropout"]
         downsample_freq = self.params["downsample_freqs"][idx]
         kernel_size = self.params["kernel_sizes"][idx]
         pooler_stride = self.params["pooler_strides"][idx]
-        pooler_length = math.ceil(window_length / kernel_size)
+        pooler_length = (window_length - kernel_size) // pooler_stride + 1
         number_knots = max(horizon_length // downsample_freq, 1)
 
         if pooler_name == "max":
@@ -29,10 +30,13 @@ class NhitsBlock(nn.Module):
             self.pooler = nn.AvgPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True)
         else:
             self.pooler = nn.LPPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True, norm_type=2)
+
         self.core = nn.Sequential(nn.Linear(pooler_length, hidden_dim),
                                   nn.GELU(),
+                                  nn.Dropout(dropout),
                                   nn.Linear(hidden_dim, 2*hidden_dim),
-                                  nn.GELU())
+                                  nn.GELU(),
+                                  nn.Dropout(dropout))
         self.backcaster = nn.Sequential(nn.Linear(2*hidden_dim, hidden_dim),
                                         nn.GELU(),
                                         nn.Linear(hidden_dim, window_length))
@@ -46,9 +50,15 @@ class NhitsBlock(nn.Module):
         forecast = self.forecaster(window_cored)
         backcast = self.backcaster(window_cored)
 
-        forecast_interpolate = f.interpolate(forecast, size=self.horizon_length, mode="linear", align_corners=True)
+        # TODO: Check whether we actually enter in some of these if cases, else only keep last one
+        if knots.shape[-1] == self.horizon_length:
+            forecast = knots
+        elif knots.shape[-1] == 1:
+            forecast = knots.expand(-1, -1, self.horizon_length)
+        else:
+            forecast = f.interpolate(knots, size=self.horizon_length, mode="linear", align_corners=True)
 
-        return backcast, forecast_interpolate
+        return backcast, forecast
 
 
 
