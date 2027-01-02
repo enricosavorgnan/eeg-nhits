@@ -4,6 +4,10 @@ import torch.nn.functional as f
 import math
 
 
+class RevIN(nn.Module):
+    pass
+
+
 class NhitsBlock(nn.Module):
 
     def __init__(self, idx, window_length, horizon_length, params, *args, **kwargs):
@@ -15,16 +19,16 @@ class NhitsBlock(nn.Module):
         hidden_dim = self.params["hidden_dim"]
         downsample_freq = self.params["downsample_freqs"][idx]
         kernel_size = self.params["kernel_sizes"][idx]
+        pooler_stride = self.params["pooler_strides"][idx]
         pooler_length = math.ceil(window_length / kernel_size)
         number_knots = max(horizon_length // downsample_freq, 1)
 
         if pooler_name == "max":
-            self.pooler = nn.MaxPool1d(kernel_size=kernel_size, stride=self.params["pooler_strides"][idx], ceil_mode=True)
+            self.pooler = nn.MaxPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True)
         elif pooler_name == "avg":
-            self.pooler = nn.AvgPool1d(kernel_size=kernel_size, stride=self.params["pooler_strides"][idx], ceil_mode=True)
+            self.pooler = nn.AvgPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True)
         else:
-            self.pooler = nn.LPPool1d(kernel_size=kernel_size, stride=self.params["pooler_strides"][idx],
-                                       ceil_mode=True)
+            self.pooler = nn.LPPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True, norm_type=2)
         self.core = nn.Sequential(nn.Linear(pooler_length, hidden_dim),
                                   nn.GELU(),
                                   nn.Linear(hidden_dim, 2*hidden_dim),
@@ -37,12 +41,12 @@ class NhitsBlock(nn.Module):
                                         nn.Linear(hidden_dim, number_knots))
 
     def forward(self, window):
-        window_pooled, idx = self.pooler(window)
+        window_pooled = self.pooler(window)
         window_cored = self.core(window_pooled)
         forecast = self.forecaster(window_cored)
         backcast = self.backcaster(window_cored)
 
-        forecast_interpolate = f.interpolate(forecast, size=self.horizon_length, mode="bicubic", align_corners=True)
+        forecast_interpolate = f.interpolate(forecast, size=self.horizon_length, mode="linear", align_corners=True)
 
         return backcast, forecast_interpolate
 
@@ -50,9 +54,8 @@ class NhitsBlock(nn.Module):
 
 class NhitsStack(nn.Module):
 
-    def __init__(self, window_length, horizon_length, device, params, *args, **kwargs):
+    def __init__(self, idx, window_length, horizon_length, params, *args, **kwargs):
         super().__init__()
-        self.device = device
         self.horizon_length = horizon_length
 
         self.blocks = nn.ModuleList([
@@ -61,7 +64,7 @@ class NhitsStack(nn.Module):
 
     def forward(self, window):
         B, C, W = window.shape
-        horizon = torch.zeros(size=[B, C, self.horizon_length]).to(self.device)
+        horizon = window.new_zeros((B, C, self.horizon_length))
 
         for block in self.blocks:
             backcast, forecast = block(window)
@@ -76,23 +79,24 @@ class NHITS(nn.Module):
 
     def __init__(self, params: dict, *args, **kwargs):
         super().__init__()
-        self.device = params["device"]
         self.horizon_length = params["horizon_length"]
         self.window_length = params["window_length"]
 
         self.stacks = nn.ModuleList([
-            NhitsStack(window_length=self.window_length, horizon_length=self.horizon_length, device=self.device, params=params["stack"]) for _ in range(params["number_stacks"])
+            NhitsStack(idx=i, window_length=self.window_length, horizon_length=self.horizon_length, params=params["stack"]) for i in range(params["number_stacks"])
         ])
 
     def forward(self, window):
         B, C, W = window.shape
-        horizon = torch.zeros(size=[B, C, self.horizon_length]).to(self.device)
+        horizon = torch.zeros(size=[B, C, self.horizon_length])
+        forecasts = []
 
         for stack in self.stacks:
             window, forecast =  stack(window)
             horizon = horizon + forecast
+            forecasts.append(forecast)
 
-        return horizon, window
+        return horizon, window, forecasts
 
 
 
