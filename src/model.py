@@ -15,15 +15,19 @@ class NhitsBlock(nn.Module):
         self.horizon_length = horizon_length
         self.params = params
 
+        # Hyper-params
         pooler_name = self.params["pooler_name"]
         hidden_dim = self.params["hidden_dim"]
         dropout = self.params["dropout"]
         downsample_freq = self.params["downsample_freqs"][idx]
         kernel_size = self.params["kernel_sizes"][idx]
         pooler_stride = self.params["pooler_strides"][idx]
+        # Define the length of the pooler and the overall number of knots
+        # Both depend on the frequency of the stack
         pooler_length = (window_length - kernel_size) // pooler_stride + 1
         number_knots = max(horizon_length // downsample_freq, 1)
 
+        # Pooler
         if pooler_name == "max":
             self.pooler = nn.MaxPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True)
         elif pooler_name == "avg":
@@ -31,6 +35,7 @@ class NhitsBlock(nn.Module):
         else:
             self.pooler = nn.LPPool1d(kernel_size=kernel_size, stride=pooler_stride, ceil_mode=True, norm_type=2)
 
+        # Core and Heads
         self.core = nn.Sequential(nn.Linear(pooler_length, hidden_dim),
                                   nn.GELU(),
                                   nn.Dropout(dropout),
@@ -44,10 +49,11 @@ class NhitsBlock(nn.Module):
                                         nn.GELU(),
                                         nn.Linear(hidden_dim, number_knots))
 
-    def forward(self, window):
+
+    def forward(self, window: torch.Tensor):
         window_pooled = self.pooler(window)
         window_cored = self.core(window_pooled)
-        forecast = self.forecaster(window_cored)
+        knots = self.forecaster(window_cored)
         backcast = self.backcaster(window_cored)
 
         # TODO: Check whether we actually enter in some of these if cases, else only keep last one
@@ -69,10 +75,12 @@ class NhitsStack(nn.Module):
         self.horizon_length = horizon_length
 
         self.blocks = nn.ModuleList([
-            NhitsBlock(idx=i, window_length=window_length, horizon_length=self.horizon_length, params=params["block"]) for i in range(params["number_blocks"])
+            NhitsBlock(idx=i, window_length=window_length, horizon_length=self.horizon_length, params=params["block"])
+            for i in range(params["number_blocks"])
         ])
 
-    def forward(self, window):
+
+    def forward(self, window: torch.Tensor):
         B, C, W = window.shape
         horizon = window.new_zeros((B, C, self.horizon_length))
 
@@ -91,22 +99,43 @@ class NHITS(nn.Module):
         super().__init__()
         self.horizon_length = params["horizon_length"]
         self.window_length = params["window_length"]
+        self.use_revin = params["revin_use"]
+
+        if self.use_revin:
+            self.revin = RevIN(num_channels=self.params["revin_n_channels"], eps=params["revin_eps"], affine=params["revin_affine"])
+        else:
+            self.revin = None
 
         self.stacks = nn.ModuleList([
             NhitsStack(idx=i, window_length=self.window_length, horizon_length=self.horizon_length, params=params["stack"]) for i in range(params["number_stacks"])
         ])
 
-    def forward(self, window):
-        B, C, W = window.shape
-        horizon = torch.zeros(size=[B, C, self.horizon_length])
+
+    def forward(self, window: torch.Tensor):
+        # Normalize
+        if self.revin is not None:
+            residual, mu, sigma = self.revin.normalize(window)
+        else:
+            residual, mu, sigma = window, None, None
+
+        # Feed
+        B, C, W = residual.shape
+        horizon = residual.new_zeros((B, C, self.horizon_length))
         forecasts = []
 
         for stack in self.stacks:
-            window, forecast =  stack(window)
+            residual, forecast = stack(residual)
             horizon = horizon + forecast
             forecasts.append(forecast)
 
-        return horizon, window, forecasts
+        # Denormalize
+        if self.revin is not None:
+            horizon = self.revin.denormalize(window=horizon, mu=mu, sigma=sigma, add_mean=True)
+            residual = self.revin.denormalize(window=residual, mu=mu, sigma=sigma, add_mean=False)
+            forecasts = [self.revin.denormalize(window=forecast, mu=mu, sigma=sigma, add_mean=(i==0) )
+                          for i, forecast in enumerate(forecasts)]
+
+        return horizon, residual, forecasts
 
 
 
