@@ -5,7 +5,37 @@ import math
 
 
 class RevIN(nn.Module):
-    pass
+    """Causal RevIN"""
+
+    def __init__(self, num_channels: int = 18, eps: float|int = 1e-5, affine: bool = False):
+        super().__init__()
+        self.num_channels = num_channels
+        self.eps = eps
+        self.affine = affine
+        if affine:
+            self.gamma = nn.Parameter(torch.ones(1, num_channels, 1))
+            self.beta = nn.Parameter(torch.zeros(1, num_channels, 1))
+
+    def normalize(self, x: torch.Tensor):
+        mu = x.mean(dim=-1, keepdim=True)
+        sigma = torch.sqrt(x.var(dim=-1, unbiased=False, keepdim=True) + self.eps)
+        x_normalized = (x - mu) / sigma
+        if self.affine:
+            x_normalized = x_normalized * self.gamma + self.beta
+        return x_normalized, mu, sigma
+
+    def denormalize(self, window: torch.Tensor, mu: torch.Tensor, sigma: torch.Tensor, add_mean: bool = True):
+        if self.affine:
+            if add_mean:
+                window = (window - self.beta) / (self.gamma + self.eps)
+            else:
+                window = window / (self.gamma + self.eps)
+        output = window * sigma
+        if add_mean:
+            output = output + mu
+        return output
+
+
 
 
 class NhitsBlock(nn.Module):
@@ -142,19 +172,21 @@ class NHITS(nn.Module):
 
 if __name__ == "__main__":
     config = {
-        "device": "cpu",
-        "window_length": 64,
-        "horizon_length": 32,
-        "number_stacks": 4,
+        "num_channels": 18,
+        "window_length": 256,   # 2.0 s @ 128 Hz
+        "horizon_length": 64,   # 0.5 s @ 128 Hz
+        "revin_use": True,      #
+        "revine_eps": 1e-5,
+        "revin_affine": False,
+        "number_stacks": 3,
         "stack": {
-            "number_blocks": 3,
-            "block": {
-                "hidden_dim": 8,
-                "downsample_freqs": [4, 4, 4],
-                "kernel_sizes": [16, 8, 4],
-                "pooler_name": "max",
-                "pooler_strides": [16, 8, 4],
-            }
+            "number_blocks": 2,
+            "hidden_dim": 64,
+            "pooler_name": "avg",
+            "kernel_sizes": [32, 16, 8, 4],         # 4, 8, 16 32 Hz
+            "pooler_strides": [32, 16, 8, 4],
+            "downsample_freqs": [8, 2, 1],
+            "dropout": 0.1,
         }
     }
 
