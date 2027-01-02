@@ -53,7 +53,7 @@ def train(model: NHITS,
             y = batch["y"].to(device)
             size = x.size(0)
 
-            forecast, backcast_residual = model(x)
+            forecast, backcast_residual, _ = model(x)
             loss_forecast = criterion(forecast, y)
             loss_backcast = criterion(backcast_residual, torch.zeros_like(backcast_residual))
             loss = loss_forecast + loss_weight * loss_backcast
@@ -81,7 +81,7 @@ def train(model: NHITS,
                 y = batch["y"].to(device)
                 size = x.size(0)
 
-                forecast, backcast_residual = model(x)
+                forecast, backcast_residual, _ = model(x)
                 val_loss_forecast = criterion(forecast, y)
                 val_loss_backcast = criterion(backcast_residual, torch.zeros_like(backcast_residual))
                 val_loss = val_loss_forecast + loss_weight * val_loss_backcast
